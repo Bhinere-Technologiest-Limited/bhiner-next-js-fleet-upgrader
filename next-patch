@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 set -u
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 REPO="Bhinere-Technologiest-Limited/bhiner-next-js-fleet-upgrader"
 BIN_NAME="next-patch"
-RAW_URL="https://raw.githubusercontent.com/${REPO}/main/${BIN_NAME}"
+API_RAW_URL="https://api.github.com/repos/${REPO}/contents/${BIN_NAME}?ref=main"
 SELF_PATH="$(realpath "$0" 2>/dev/null || command -v "$0")"
 
 export PATH="$HOME/.bun/bin:/home/www/.bun/bin:/root/.bun/bin:$PATH"
@@ -78,7 +78,7 @@ self_update() {
   local tmp_file
   tmp_file="$(mktemp)"
 
-  if ! curl -fsSL --max-time 10 "${RAW_URL}?t=$(date +%s)" -o "$tmp_file"; then
+  if ! curl -fsSL --max-time 10 -H "Accept: application/vnd.github.v3.raw" "$API_RAW_URL" -o "$tmp_file"; then
     printf "${C_RED}✖ Failed to download update.${C_RESET}\n"
     rm -f "$tmp_file"
     return 1
@@ -109,7 +109,7 @@ self_update() {
 
 check_for_updates() {
   local remote_ver
-  remote_ver=$(curl -fsSL --max-time 2 "${RAW_URL}?t=$(date +%s)" 2>/dev/null | grep -m1 '^VERSION=' | cut -d'"' -f2 || true)
+  remote_ver=$(curl -fsSL --max-time 2 -H "Accept: application/vnd.github.v3.raw" "$API_RAW_URL" 2>/dev/null | grep -m1 '^VERSION=' | cut -d'"' -f2 || true)
 
   if [ -n "$remote_ver" ] && [ "$remote_ver" != "$VERSION" ]; then
     printf "${C_YELLOW}${C_BOLD}⬆ Update available: v%s ➔ v%s${C_RESET}\n\n" "$VERSION" "$remote_ver"
@@ -123,6 +123,63 @@ check_for_updates() {
       fi
     fi
   fi
+}
+
+# Verify Git connection & guide user to sign in; only write to --global if connection succeeds
+ensure_git_ready() {
+  local remote_url
+  remote_url=$(git remote get-url origin 2>/dev/null || echo "")
+
+  if [ -z "$remote_url" ]; then
+    printf "${C_YELLOW}⚠ No Git remote 'origin' configured for this folder.${C_RESET}\n"
+    printf "${C_DIM}  Guide: Run 'git remote add origin <your-repo-url>' to link a repository.${C_RESET}\n"
+    return 1
+  fi
+
+  local cur_name cur_email
+  cur_name=$(git config user.name 2>/dev/null || echo "")
+  cur_email=$(git config user.email 2>/dev/null || echo "")
+
+  if [ -z "$cur_name" ] || [ -z "$cur_email" ]; then
+    printf "${C_YELLOW}${C_BOLD}⚠ Git account identity is not set for user '%s'.${C_RESET}\n" "$(whoami)"
+    printf "${C_DIM}  Please sign in with your Git identity. It will only be saved globally after verifying remote access.${C_RESET}\n\n"
+
+    local input_name input_email
+    read -rp "  Git User Name  (e.g. Lok Wang): " input_name
+    read -rp "  Git User Email (e.g. lok@bhiner-tech.com): " input_email
+    echo ""
+
+    if [ -z "$input_name" ] || [ -z "$input_email" ]; then
+      printf "${C_RED}✖ Name and Email cannot be empty. Skipping Git push.${C_RESET}\n"
+      return 1
+    fi
+
+    printf "${C_CYAN}▶ Checking remote connection to %s...${C_RESET}\n" "$remote_url"
+    if GIT_TERMINAL_PROMPT=0 git ls-remote --exit-code origin HEAD >/dev/null 2>&1; then
+      git config --global user.name "$input_name"
+      git config --global user.email "$input_email"
+      printf "${C_GREEN}✔ Connection verified! Saved '%s <%s>' to global Git config.${C_RESET}\n\n" "$input_name" "$input_email"
+      return 0
+    else
+      printf "${C_RED}✖ Failed to connect to remote repository (authentication failed).${C_RESET}\n"
+      printf "${C_YELLOW}  Global Git config was NOT modified. Please authenticate first:${C_RESET}\n"
+      if [[ "$remote_url" == http* ]]; then
+        printf "${C_DIM}  • HTTPS: Run 'git config --global credential.helper store' then 'git fetch' to sign in with your PAT.${C_RESET}\n"
+      else
+        printf "${C_DIM}  • SSH:   Ensure your SSH key (~/.ssh/id_ed25519) is added to GitHub/GitLab and test with 'ssh -T'.${C_RESET}\n"
+      fi
+      return 1
+    fi
+  fi
+
+  # Identity already exists; still verify remote connection before pushing
+  printf "${C_CYAN}▶ Verifying remote connection...${C_RESET}\n"
+  if ! GIT_TERMINAL_PROMPT=0 git ls-remote --exit-code origin HEAD >/dev/null 2>&1; then
+    printf "${C_RED}✖ Cannot connect to %s. Check your SSH key or HTTPS credentials.${C_RESET}\n" "$remote_url"
+    return 1
+  fi
+
+  return 0
 }
 
 # Handle CLI flags
@@ -185,24 +242,47 @@ for dir in "${NEXT_PROJECTS[@]}"; do
   name=$(basename "$dir")
   cd "$dir" || continue
   cur_ver=$(grep -o '"next"[[:space:]]*:[[:space:]]*"[^"]*"' package.json | head -n1 | cut -d'"' -f4)
-  branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "N/A")
+
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    is_git=1
+    branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")
+  else
+    is_git=0
+    branch="No Git"
+  fi
 
   printf "${C_MAGENTA}${C_BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${C_RESET}\n"
   printf "${C_BOLD}📦 Project:${C_RESET} ${C_CYAN}%s${C_RESET}  ${C_DIM}| Next: %s | Branch: %s${C_RESET}\n\n" "$name" "${cur_ver:-?}" "$branch"
 
-  select_menu "Choose action for [$name]:" \
-    "Git Pull ➔ Upgrade Next.js ➔ Build" \
-    "Skip Pull ➔ Upgrade Next.js ➔ Build" \
-    "Skip this project"
+  if [ "$is_git" -eq 0 ]; then
+    printf "${C_YELLOW}ℹ  This folder is not a Git repository.${C_RESET}\n"
+    printf "${C_DIM}   To enable Git sync later, run: git init && git remote add origin <repo-url>${C_RESET}\n\n"
+    select_menu "Choose action for [$name]:" \
+      "Upgrade Next.js ➔ Build (Local only)" \
+      "Skip this project"
 
-  if [ "$SELECTED_IDX" -eq 2 ]; then
-    printf "${C_DIM}⏭  Skipped %s${C_RESET}\n\n" "$name"
-    SKIPPED+=("$name")
-    continue
+    if [ "$SELECTED_IDX" -eq 1 ]; then
+      printf "${C_DIM}⏭  Skipped %s${C_RESET}\n\n" "$name"
+      SKIPPED+=("$name")
+      continue
+    fi
+    do_pull=0
+  else
+    select_menu "Choose action for [$name]:" \
+      "Git Pull ➔ Upgrade Next.js ➔ Build" \
+      "Skip Pull ➔ Upgrade Next.js ➔ Build" \
+      "Skip this project"
+
+    if [ "$SELECTED_IDX" -eq 2 ]; then
+      printf "${C_DIM}⏭  Skipped %s${C_RESET}\n\n" "$name"
+      SKIPPED+=("$name")
+      continue
+    fi
+    do_pull=$([ "$SELECTED_IDX" -eq 0 ] && echo 1 || echo 0)
   fi
 
   # Step 1: Optional Git Pull
-  if [ "$SELECTED_IDX" -eq 0 ]; then
+  if [ "$do_pull" -eq 1 ]; then
     printf "${C_CYAN}▶ Running git pull...${C_RESET}\n"
     if ! git pull; then
       printf "${C_RED}✖ git pull failed!${C_RESET}\n"
@@ -230,28 +310,33 @@ for dir in "${NEXT_PROJECTS[@]}"; do
   new_ver=$(grep -o '"next"[[:space:]]*:[[:space:]]*"[^"]*"' package.json | head -n1 | cut -d'"' -f4)
   printf "${C_GREEN}✔ Build succeeded! (Next.js: %s ➔ %s)${C_RESET}\n\n" "${cur_ver:-?}" "${new_ver:-?}"
 
-  # Step 4: Confirm Branch & Push
-  if [ "$branch" != "N/A" ]; then
+  # Step 4: Confirm Branch & Push (only for Git repos)
+  if [ "$is_git" -eq 1 ]; then
     select_menu "Push package.json update to remote branch [${branch}]?" \
       "Yes, Commit & Push to origin/${branch}" \
       "No, keep changes local"
 
     if [ "$SELECTED_IDX" -eq 0 ]; then
-      git add package.json 2>/dev/null || true
-      [ -f bun.lock ] && git add bun.lock
-      [ -f bun.lockb ] && git add bun.lockb
-      [ -f package-lock.json ] && git add package-lock.json
+      if ensure_git_ready; then
+        git add package.json 2>/dev/null || true
+        [ -f bun.lock ] && git add bun.lock
+        [ -f bun.lockb ] && git add bun.lockb
+        [ -f package-lock.json ] && git add package-lock.json
 
-      if git diff --cached --quiet; then
-        printf "${C_YELLOW}ℹ  No changes in package.json to commit.${C_RESET}\n"
-      else
-        if git commit -m "chore: upgrade next.js to ${new_ver}" && git push origin "HEAD:${branch}"; then
-          printf "${C_GREEN}✔ Pushed successfully to origin/%s!${C_RESET}\n" "$branch"
+        if git diff --cached --quiet; then
+          printf "${C_YELLOW}ℹ  No changes in package.json to commit.${C_RESET}\n"
         else
-          printf "${C_RED}✖ Git commit/push failed!${C_RESET}\n"
-          FAILED+=("$name (git push)")
-          continue
+          if git commit -m "chore: upgrade next.js to ${new_ver}" && git push origin "HEAD:${branch}"; then
+            printf "${C_GREEN}✔ Pushed successfully to origin/%s!${C_RESET}\n" "$branch"
+          else
+            printf "${C_RED}✖ Git commit/push failed!${C_RESET}\n"
+            FAILED+=("$name (git push)")
+            continue
+          fi
         fi
+      else
+        FAILED+=("$name (git auth)")
+        continue
       fi
     fi
   fi
