@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -e
 
-REPO="YOUR_GITHUB_ORG/next-cve-patcher"
+REPO="Bhinere-Technologiest-Limited/bhiner-next-js-fleet-upgrader"
 BIN_NAME="next-patch"
 INSTALL_DIR="/usr/local/bin"
 
