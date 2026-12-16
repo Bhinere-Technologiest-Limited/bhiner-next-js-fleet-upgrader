@@ -1,0 +1,196 @@
+#!/usr/bin/env bash
+set -u
+
+export PATH="$HOME/.bun/bin:/home/www/.bun/bin:/root/.bun/bin:$PATH"
+
+WWWROOT="${1:-/www/wwwroot}"
+
+# Colors
+C_RESET="\033[0m"
+C_BOLD="\033[1m"
+C_DIM="\033[2m"
+C_CYAN="\033[36m"
+C_GREEN="\033[32m"
+C_YELLOW="\033[33m"
+C_RED="\033[31m"
+C_MAGENTA="\033[35m"
+C_BG_CYAN="\033[46;30m"
+
+cleanup() { printf "\033[?25h"; }
+trap cleanup EXIT
+
+draw_banner() {
+  clear
+  printf "${C_CYAN}${C_BOLD}"
+  echo "╔══════════════════════════════════════════════════════════╗"
+  echo "║           BHINER TECHNOLOGIES LIMITED                    ║"
+  echo "║           Next.js CVE Patcher (next-patch)               ║"
+  echo "║                                       Powered by Lok     ║"
+  echo "╚══════════════════════════════════════════════════════════╝"
+  printf "${C_RESET}\n"
+}
+
+# Pure Bash Arrow-Key Selector (returns index in SELECTED_IDX)
+select_menu() {
+  local prompt="$1"
+  shift
+  local options=("$@")
+  local count=${#options[@]}
+  local selected=0
+  local key rest
+
+  printf "${C_BOLD}${C_YELLOW}? %s${C_RESET}${C_DIM}(Use ↑/↓ arrows, Enter to confirm)${C_RESET}\n" "$prompt"
+  printf "\033[?25l"
+
+  while true; do
+    for i in "${!options[@]}"; do
+      if [ "$i" -eq "$selected" ]; then
+        printf "  ${C_BG_CYAN}${C_BOLD} ❯ \%s${C_RESET}\n" "${options[$i]}"
+      else
+        printf "    ${C_DIM}\%s${C_RESET}\n" "${options[$i]}"
+      fi
+    done
+
+    IFS= read -rsn1 key
+    if [[ "$key" == $'\x1b' ]]; then
+      IFS= read -rsn2 -t 0.1 rest || true
+      case "$rest" in
+        "[A") ((selected = (selected - 1 + count) % count)) ;;
+        "[B") ((selected = (selected + 1) % count)) ;;
+      esac
+    elif [[ "$key" == "" ]]; then
+      break
+    fi
+
+    printf "\033[%dA" "$count"
+  done
+
+  printf "\033[?25h\n"
+  SELECTED_IDX=$selected
+}
+
+# Detect package manager
+if command -v bun >/dev/null 2>&1; then
+  PKG_MGR="bun"
+else
+  PKG_MGR="npm"
+fi
+
+draw_banner
+printf "${C_DIM}Target Dir: %s | Package Manager: %s | User: %s${C_RESET}\n\n" "$WWWROOT" "$PKG_MGR" "$(whoami)"
+
+if [ ! -d "$WWWROOT" ]; then
+  printf "${C_RED}✖ Directory not found: %s${C_RESET}\n" "$WWWROOT"
+  exit 1
+fi
+
+# Scan for Next.js projects
+NEXT_PROJECTS=()
+for dir in "$WWWROOT"/*/; do
+  [ -f "${dir}package.json" ] || continue
+  if grep -q '"next"' "${dir}package.json"; then
+    NEXT_PROJECTS+=("${dir%/}")
+  fi
+done
+
+if [ ${#NEXT_PROJECTS[@]} -eq 0 ]; then
+  printf "${C_RED}✖ No Next.js projects found in %s.${C_RESET}\n" "$WWWROOT"
+  exit 0
+fi
+
+printf "${C_GREEN}✔ Found %d Next.js project(s):${C_RESET}\n" "${#NEXT_PROJECTS[@]}"
+for p in "${NEXT_PROJECTS[@]}"; do
+  ver=$(grep -o '"next"[[:space:]]*:[[:space:]]*"[^"]*"' "$p/package.json" | head -n1 | cut -d'"' -f4)
+  printf "  • ${C_CYAN}%-22s${C_RESET}${C_DIM}(next: %s)${C_RESET}\n" "$(basename "$p")" "${ver:-unknown}"
+done
+echo ""
+
+UPDATED=()
+SKIPPED=()
+FAILED=()
+
+for dir in "${NEXT_PROJECTS[@]}"; do
+  name=$(basename "$dir")
+  cd "$dir" || continue
+  cur_ver=$(grep -o '"next"[[:space:]]*:[[:space:]]*"[^"]*"' package.json | head -n1 | cut -d'"' -f4)
+  branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "N/A")
+
+  printf "${C_MAGENTA}${C_BOLD}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${C_RESET}\n"
+  printf "${C_BOLD}📦 Project:${C_RESET}${C_CYAN}%s${C_RESET}${C_DIM}| Next: %s | Branch: %s${C_RESET}\n\n" "$name" "${cur_ver:-?}" "$branch"
+
+  select_menu "Choose action for [$name]:" \
+    "Git Pull ➔ Upgrade Next.js ➔ Build" \
+    "Skip Pull ➔ Upgrade Next.js ➔ Build" \
+    "Skip this project"
+
+  if [ "$SELECTED_IDX" -eq 2 ]; then
+    printf "${C_DIM}⏭  Skipped %s${C_RESET}\n\n" "$name"
+    SKIPPED+=("$name")
+    continue
+  fi
+
+  # Step 1: Optional Git Pull
+  if [ "$SELECTED_IDX" -eq 0 ]; then
+    printf "${C_CYAN}▶ Running git pull...${C_RESET}\n"
+    if ! git pull; then
+      printf "${C_RED}✖ git pull failed!${C_RESET}\n"
+      FAILED+=("$name (git pull)")
+      continue
+    fi
+  fi
+
+  # Step 2: Upgrade Next.js
+  printf "${C_CYAN}▶ Upgrading Next.js via %s...${C_RESET}\n" "$PKG_MGR"
+  if [ "$PKG_MGR" = "bun" ]; then
+    bun add next@latest || { printf "${C_RED}✖ bun add failed!${C_RESET}\n"; FAILED+=("$name (upgrade)"); continue; }
+  else
+    npm install next@latest || { printf "${C_RED}✖ npm install failed!${C_RESET}\n"; FAILED+=("$name (upgrade)"); continue; }
+  fi
+
+  # Step 3: Build
+  printf "${C_CYAN}▶ Building project...${C_RESET}\n"
+  if [ "$PKG_MGR" = "bun" ]; then
+    bun run build || { printf "${C_RED}✖ Build failed!${C_RESET}\n"; FAILED+=("$name (build)"); continue; }
+  else
+    npm run build || { printf "${C_RED}✖ Build failed!${C_RESET}\n"; FAILED+=("$name (build)"); continue; }
+  fi
+
+  new_ver=$(grep -o '"next"[[:space:]]*:[[:space:]]*"[^"]*"' package.json | head -n1 | cut -d'"' -f4)
+  printf "${C_GREEN}✔ Build succeeded! (Next.js: %s ➔ %s)${C_RESET}\n\n" "${cur_ver:-?}" "${new_ver:-?}"
+
+  # Step 4: Confirm Branch & Push
+  if [ "$branch" != "N/A" ]; then
+    select_menu "Push package.json update to remote branch [${branch}]?" \
+      "Yes, Commit & Push to origin/${branch}" \
+      "No, keep changes local"
+
+    if [ "$SELECTED_IDX" -eq 0 ]; then
+      git add package.json 2>/dev/null || true
+      [ -f bun.lock ] && git add bun.lock
+      [ -f bun.lockb ] && git add bun.lockb
+      [ -f package-lock.json ] && git add package-lock.json
+
+      if git diff --cached --quiet; then
+        printf "${C_YELLOW}ℹ  No changes in package.json to commit.${C_RESET}\n"
+      else
+        if git commit -m "chore: upgrade next.js to ${new_ver}" && git push origin "HEAD:${branch}"; then
+          printf "${C_GREEN}✔ Pushed successfully to origin/%s!${C_RESET}\n" "$branch"
+        else
+          printf "${C_RED}✖ Git commit/push failed!${C_RESET}\n"
+          FAILED+=("$name (git push)")
+          continue
+        fi
+      fi
+    fi
+  fi
+
+  UPDATED+=("$name (${new_ver:-latest})")
+  echo ""
+done
+
+# Summary
+printf "${C_CYAN}${C_BOLD}═════════════════════════ SUMMARY ═════════════════════════${C_RESET}\n"
+printf "${C_GREEN}✔ Updated (\%d):${C_RESET} %s\n" "${#UPDATED[@]}" "${UPDATED[*]:-None}"
+printf "${C_YELLOW}⏭ Skipped (\%d):${C_RESET} %s\n" "${#SKIPPED[@]}" "${SKIPPED[*]:-None}"
+printf "${C_RED}✖ Failed  (\%d):${C_RESET} %s\n" "${#FAILED[@]}" "${FAILED[*]:-None}"
+printf "${C_DIM}— Bhiner Technologies Limited \vert{} Powered by Lok —${C_RESET}\n\n"
